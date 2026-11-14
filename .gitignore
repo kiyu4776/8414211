@@ -1,5 +1,11 @@
 /debug/*
+/debug
 /release/
 /raw/
 /include/bundle.min.js
 /.vscode
+/jb
+.DS_Store
+server.py
+package-lock.json
+package/

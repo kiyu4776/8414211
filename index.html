@@ -6,14 +6,31 @@
 <meta property="og:title" content="decompiler">
 <link rel="icon" href="assets/favicon.ico">
 <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.css">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/codemirror@5.65.8/theme/ayu-mirage.css"> <!-- theme -->
+<!-- https://cdn.jsdelivr.net/npm/codemirror@5.65.8/theme/   -->
 <script src="include/arm64.min.js"></script>
 <script src="include/elf.min.js"></script>
 <script src="include/decompiler.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/codemirror.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/clike/clike.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.16/mode/gas/gas.min.js"></script>
+
 <style>
-.CodeMirror { height:70vh; touch-action: manipulation; }
+.CodeMirror { height:70vh; touch-action: manipulation; -webkit-touch-callout:none; }
+@media (pointer:coarse) { #xref { font-size:14px; } #xref .i { padding:10px; } }
+.background { background-color: #0f111a;}
+#xref { position:fixed; display:none; z-index:1000; max-width:min(92vw,520px); max-height:50vh; overflow:auto; background:#1f2430; color:#cccac2; border:1px solid #3a4052; border-radius:6px; font:12px/1.5 ui-monospace,Menlo,monospace; box-shadow:0 6px 24px rgba(0,0,0,.45); }
+#xref .h { padding:6px 10px; color:#8a9199; border-bottom:1px solid #3a4052; position:sticky; top:0; background:#1f2430; }
+#xref .i { display:flex; gap:10px; padding:5px 10px; cursor:pointer; white-space:nowrap; }
+#xref .i:hover { background:#2b3245; }
+#xref .i.n { opacity:.55; }
+#xref .i.n:hover { background:none; }
+#xref .k { min-width:52px; color:#ffcc66; flex:none; }
+#xref .f { color:#73d0ff; overflow:hidden; text-overflow:ellipsis; }
+#xref .a { color:#8a9199; margin-left:auto; }
+.arrows-on .CodeMirror-line { padding-left:76px !important; }
+#arrows { position:absolute; left:0; top:0; pointer-events:none; z-index:3; overflow:visible; }
+
 </style>
 </head>
 <body>
@@ -23,50 +40,121 @@
 <button id="copy" disabled>copy</button>
 <hr style="border:0;border-top:1px solid #888;margin:8px 0">
 <textarea id="out">-</textarea>
+<div id="xref"></div>
 <hr style="border:0;border-top:1px solid #888;margin:8px 0">
 
 <script>
-var asmText = '', cText = '', cur = '';
 var out = document.getElementById('out');
 var editor = CodeMirror.fromTextArea(out, {
-  mode: 'gas', readOnly: 'nocursor', lineNumbers: true, lineWrapping: true, viewportMargin: Infinity
+  mode: 'gas',  lineNumbers: true, lineWrapping: true, theme: 'ayu-mirage', readOnly: true
 });
 var bC = document.getElementById('clike'), bF = document.getElementById('full'), bCopy = document.getElementById('copy');
+var asmDoc = null, cDoc = null, curDoc = null;
+var functionList = [], xrefTable = {}, xrefFrom = { fns: {}, at: {} }, addrLine = new Map();
 
 function split(t) {
-  var lines = t.split('\n'), asm = [], c = [], inC = false;
+  var lines = t.split('\n'), asm = [], c = [], inC = false, heads = [], addrs = new Map();
   for (var i = 0; i < lines.length; i++) {
-    if (lines[i] === '--- --- decompile --- ---') { inC = true; continue; }
-    if (/^=== .* @ .* ===$/.test(lines[i])) inC = false;
+    if (lines[i] === '--- --- decompile --- ---') { inC = true; if (heads.length) heads[heads.length - 1].cLine = c.length; continue; }
+    var m = /^=== (.*) @ .* ===$/.exec(lines[i]);
+    if (m) { inC = false; heads.push({ name: m[1], asmLine: asm.length, cLine: null }); }
+    if (!inC) {
+      var im = /^\s+0x([0-9a-f]+)  \S/i.exec(lines[i]);
+      if (im) { var av = parseInt(im[1], 16); if (!addrs.has(av)) addrs.set(av, asm.length); }
+    }
     (inC ? c : asm).push(lines[i]);
   }
-  return { asm: asm.join('\n').replace(/\s+$/, ''), c: c.join('\n').replace(/^\s+|\s+$/g, '') };
+  return { asm: asm.join('\n').replace(/\s+$/, ''), c: c.join('\n').replace(/^\s+|\s+$/g, ''), heads: heads, addrs: addrs };
 }
 
-function show(text, language) {
-  cur = text;
-  editor.setOption('mode', language === 'c' ? 'text/x-csrc' : 'gas');
-  editor.setValue(text);
-  editor.refresh();
+function showDoc(doc) {
+  if (!doc || doc === curDoc) return;
+  curDoc = doc;
+  editor.swapDoc(doc);
+  updateArrowMode();
+}
+
+function setMessage(t) {
+  curDoc = CodeMirror.Doc(t, 'gas');
+  editor.swapDoc(curDoc);
+  updateArrowMode();
+}
+
+function progressMessage(p) {
+  var t = 'decompiling...';
+  if (p.name) t += ' (' + p.name + ' : ' + p.index + ' / ' + p.total + ')';
+  else if (p.total) t += ' (' + p.total + ' functions)';
+  curDoc.setValue(t);
+}
+
+function apply(t, fns, xr, xf) {
+  xrefTable = xr || {};
+  xrefFrom = xf || { fns: {}, at: {} };
+  hideXref();
+  var p = split(t);
+  addrLine = p.addrs;
+  functionList = (fns || []).map(function (f, i) {
+    var h = p.heads.length === fns.length ? p.heads[i] : null;
+    return { name: f.name, start: f.start, end: f.end, asmLine: h ? h.asmLine : null, cLine: h ? h.cLine : null };
+  });
+  asmDoc = CodeMirror.Doc(p.asm, 'gas');
+  buildArrows();
+  cDoc = CodeMirror.Doc(p.c, 'text/x-csrc');
+  showDoc(asmDoc);
+  bC.disabled = bF.disabled = bCopy.disabled = false;
+}
+
+var workerUrl = null, worker = null;
+function makeWorker() {
+  if (worker) return worker;
+  var base = new URL('include/', location.href).href;
+  var src = "importScripts('" + base + "arm64.min.js','" + base + "elf.min.js','" + base + "decompiler.min.js');" +
+    "onmessage=function(e){var fns=[],xr={},xf={fns:{},at:{}},last=0;try{var t=decompile({bytes:new Uint8Array(e.data.buf),name:e.data.name,allFunctions:true,format:'text',onXrefs:function(t,f){xr=t;xf=f;},onProgress:function(p){if(p.functions)fns=p.functions;var n=Date.now();if(p.phase!=='finish'&&n-last<60)return;last=n;postMessage({id:e.data.id,progress:{name:p.name,index:p.index,total:p.total}});}});postMessage({id:e.data.id,text:t,functions:fns,xrefs:xr,xrefsFrom:xf});}catch(err){postMessage({id:e.data.id,error:String(err)});}};";
+  workerUrl = URL.createObjectURL(new Blob([src], { type: 'text/javascript' }));
+  worker = new Worker(workerUrl);
+  return worker;
+}
+
+var job = 0;
+function decompileInWorker(buf, name, done, fail, crash, progress) {
+  var id = ++job, w;
+  try { w = makeWorker(); } catch (e) { return false; }
+  w.onmessage = function (e) {
+    if (e.data.id !== id) return;
+    if (e.data.progress) progress(e.data.progress);
+    else if (e.data.error) fail(e.data.error);
+    else done(e.data.text, e.data.functions, e.data.xrefs, e.data.xrefsFrom);
+  };
+  w.onerror = function () { crash(); };
+  w.postMessage({ id: id, buf: buf, name: name }, [buf]);
+  return true;
 }
 
 var fileInput = document.getElementById('file');
 function loadFile(f) {
   if (!f) return;
-  editor.setValue('decompiling...');
+  setMessage('decompiling...');
+  bC.disabled = bF.disabled = bCopy.disabled = true;
   var r = new FileReader();
   r.onload = function () {
-    setTimeout(function () {
-      try {
-        var t = decompile({ bytes: new Uint8Array(r.result), name: f.name, allFunctions: true, format: 'text' });
-        var p = split(t);
-        asmText = p.asm; cText = p.c;
-        show(asmText);
-        bC.disabled = bF.disabled = bCopy.disabled = false;
-      } catch (err) {
-        editor.setValue(String(err));
-      }
-    }, 20);
+    var fail = function (m) { setMessage(String(m)); };
+    var sync = function () {
+      setTimeout(function () {
+        try {
+          var fns = [];
+          var xr = {}, xf = { fns: {}, at: {} };
+          var t = decompile({ bytes: new Uint8Array(r.result), name: f.name, allFunctions: true, format: 'text', onXrefs: function (x, f) { xr = x; xf = f; }, onProgress: function (p) { if (p.functions) fns = p.functions; } });
+          apply(t, fns, xr, xf);
+        } catch (err) { fail(err); }
+      }, 20);
+    };
+    var buf = r.result.slice(0);
+    var started = decompileInWorker(buf, f.name, apply, fail, function () {
+      if (worker) { worker.terminate(); worker = null; }
+      if (workerUrl) { URL.revokeObjectURL(workerUrl); workerUrl = null; }
+      sync();
+    }, progressMessage);
+    if (!started) sync();
   };
   r.readAsArrayBuffer(f);
 }
@@ -77,9 +165,277 @@ document.body.addEventListener('drop', function (e) {
   e.preventDefault();
   loadFile(e.dataTransfer.files[0]);
 });
-bC.onclick = function () { show(cText, 'c'); };
-bF.onclick = function () { show(asmText, 'armasm'); };
+bC.onclick = function () { showDoc(cDoc); };
+bF.onclick = function () { showDoc(asmDoc); };
 bCopy.onclick = function () { navigator.clipboard.writeText(editor.getValue()); };
+
+var xrefBox = document.getElementById('xref');
+function hideXref() { xrefBox.style.display = 'none'; }
+
+function xrefKeys(word) {
+  var keys = [], i;
+  for (i = 0; i < functionList.length; i++) if (functionList[i].name === word) { keys.push('0x' + Number(functionList[i].start).toString(16)); break; }
+  var m = /^(?:0x|sub_|global_|fnptr_|loc_|L_)([0-9a-fA-F]+)$/.exec(word);
+  if (m) keys.push('0x' + parseInt(m[1], 16).toString(16));
+  keys.push('sym:' + word);
+  if (word.charAt(0) !== '_') keys.push('sym:_' + word); else keys.push('sym:' + word.slice(1));
+  return keys;
+}
+
+function xrefFind(word) { // returns { to: [], from: [] }
+  var keys = xrefKeys(word), to = [], seen = {};
+  keys.forEach(function (k) {
+    (xrefTable[k] || []).forEach(function (e) {
+      var id = e.from + e.kind;
+      if (!seen[id]) { seen[id] = 1; to.push(e); }
+    });
+  });
+  var from = [];
+  if (xrefFrom.fns[word]) from = xrefFrom.fns[word];
+  else if (/^0x[0-9a-fA-F]+$/.test(word)) from = xrefFrom.at['0x' + parseInt(word, 16).toString(16)] || [];
+  return { to: to, from: from };
+}
+
+function gotoLine(line) {
+  editor.setCursor({ line: line, ch: 0 });
+  editor.scrollIntoView({ line: line, ch: 0 }, 120);
+  editor.focus();
+}
+
+function jumpAt(fnName, hex) {
+  var fn = null, i;
+  for (i = 0; i < functionList.length; i++) if (functionList[i].name === fnName) { fn = functionList[i]; break; }
+  if (hex && asmDoc && curDoc !== asmDoc) showDoc(asmDoc);
+  if (!fn) return false;
+  var asm = curDoc === asmDoc, line = asm ? fn.asmLine : fn.cLine;
+  if (line == null) return false;
+  if (asm && hex) {
+    var at = addrLine.get(parseInt(hex, 16));
+    if (at != null) line = at;
+  }
+  gotoLine(line);
+  return true;
+}
+
+function jumpTo(e) { jumpAt(e.fn, e.from); }
+
+function canJumpToAddress(hex) { return /^0x/.test(hex) && addrLine.has(parseInt(hex, 16)); }
+
+function jumpToAddress(hex) {
+  var at = addrLine.get(parseInt(hex, 16));
+  if (at == null || !asmDoc) return false;
+  if (curDoc !== asmDoc) showDoc(asmDoc);
+  gotoLine(at);
+  return true;
+}
+
+function addSection(title) {
+  var h = document.createElement('div');
+  h.className = 'h';
+  h.textContent = title;
+  xrefBox.appendChild(h);
+}
+
+function addRow(kind, name, addr, onclick) {
+  var row = document.createElement('div');
+  row.className = onclick ? 'i' : 'i n';
+  var k = document.createElement('span'); k.className = 'k'; k.textContent = kind;
+  var f = document.createElement('span'); f.className = 'f'; f.textContent = name;
+  var a = document.createElement('span'); a.className = 'a'; a.textContent = addr;
+  row.appendChild(k); row.appendChild(f); row.appendChild(a);
+  if (onclick) row.onclick = onclick; else row.style.cursor = 'default';
+  xrefBox.appendChild(row);
+}
+
+function showXref(word, x, y, res) {
+  res = res || xrefFind(word);
+  xrefBox.innerHTML = '';
+  if (res.to.length) { 
+    addSection(word + ' : ' + res.to.length + ' xrefs to');
+    res.to.forEach(function (e) { addRow(e.kind, e.fn, e.from, function () { hideXref(); jumpTo(e); }); });
+  }
+  if (res.from.length) { 
+    addSection(word + ' : ' + res.from.length + ' xrefs from');
+    res.from.forEach(function (e) {
+      var addr = e.at || '';
+      var jumpable = canJumpToAddress(e.to);
+      var name = e.label + (e.n > 1 ? '  x' + e.n : '');
+      addRow(e.kind, name, addr, jumpable ? function () { hideXref(); jumpToAddress(e.to); } : null);
+    });
+  }
+  xrefBox.style.display = 'block';
+  var w = xrefBox.offsetWidth, hh = xrefBox.offsetHeight;
+  xrefBox.style.left = Math.max(4, Math.min(x, window.innerWidth - w - 4)) + 'px';
+  xrefBox.style.top = Math.max(4, Math.min(y + 8, window.innerHeight - hh - 4)) + 'px';
+}
+
+var hoverTimer = null, hideTimer = null, curWord = null, pressed = 0;
+function cancelHide() { clearTimeout(hideTimer); }
+function scheduleHide() { if (Date.now() - pressed < 1500) return; clearTimeout(hideTimer); hideTimer = setTimeout(hideXref, 200); }
+var hideXrefBase = hideXref;
+hideXref = function () { curWord = null; hideXrefBase(); };
+xrefBox.addEventListener('mouseenter', cancelHide);
+xrefBox.addEventListener('mouseleave', scheduleHide);
+
+function xrefAt(cm, clientX, clientY, hover) {
+  var pos = cm.coordsChar({ left: clientX, top: clientY }, 'window');
+  if (pos.outside) { if (hover && curWord) scheduleHide(); return; }
+  var r = cm.findWordAt(pos), word = cm.getRange(r.anchor, r.head);
+  if (!word || !functionList.length) { if (hover && curWord) scheduleHide(); return; }
+  if (hover && word === curWord) { cancelHide(); return; }
+  var res = xrefFind(word);
+  if (!res.to.length && !res.from.length) { if (hover) { if (curWord) scheduleHide(); } else hideXref(); return; }
+  cancelHide();
+  curWord = word;
+  if (hover) {
+    var c = cm.charCoords(r.anchor, 'window');
+    showXref(word, c.left, c.bottom - 8, res);
+  } else showXref(word, clientX, clientY, res);
+}
+
+editor.getWrapperElement().addEventListener('mousemove', function (ev) {
+  if (ev.buttons || Date.now() - pressed < 1500) return;
+  clearTimeout(hoverTimer);
+  hoverTimer = setTimeout(function () { xrefAt(editor, ev.clientX, ev.clientY, true); }, 120);
+});
+editor.getWrapperElement().addEventListener('mouseleave', function () { clearTimeout(hoverTimer); if (curWord) scheduleHide(); });
+editor.on('dblclick', function (cm, ev) { xrefAt(cm, ev.clientX, ev.clientY, false); });
+editor.on('scroll', function () { hideXref(); });
+window.addEventListener('scroll', function () { hideXref(); }, { passive: true });
+document.addEventListener('mousedown', function (e) { if (Date.now() - pressed < 1200) return; if (!xrefBox.contains(e.target)) hideXref(); });
+document.addEventListener('touchstart', function (e) { if (!xrefBox.contains(e.target)) hideXref(); }, { passive: true });
+var pressTimer = null, pressXY = null;
+var wrapEl = editor.getWrapperElement();
+wrapEl.addEventListener('touchstart', function (e) {
+  clearTimeout(pressTimer);
+  if (e.touches.length !== 1) return;
+  var t = e.touches[0];
+  pressXY = { x: t.clientX, y: t.clientY };
+  pressTimer = setTimeout(function () { pressed = Date.now(); xrefAt(editor, pressXY.x, pressXY.y, false); }, 450);
+}, { passive: true });
+wrapEl.addEventListener('touchmove', function (e) {
+  var t = e.touches[0];
+  if (pressXY && (Math.abs(t.clientX - pressXY.x) > 8 || Math.abs(t.clientY - pressXY.y) > 8)) clearTimeout(pressTimer);
+}, { passive: true });
+['touchend', 'touchcancel'].forEach(function (n) { wrapEl.addEventListener(n, function () { clearTimeout(pressTimer); }, { passive: true }); });
+wrapEl.addEventListener('contextmenu', function (e) { if (Date.now() - pressed < 1500) e.preventDefault(); });
+document.addEventListener('keydown', function (e) { if (e.key === 'Escape') hideXref(); });
+
+var ARROW_LANES = 8, ARROW_LANE_W = 7, ARROW_TIP = 70, ARROW_MAX_SPAN = 2000, ARROW_MAX_DRAW = 1500;
+var arrowRaw = [], arrowLaid = [], arrowOn = false, arrowSvg = null, arrowRaf = 0, fnStartLines = [];
+var BRANCH_KIND = /^(b|b\.[a-z]+|cbn?z|tbn?z)$/;
+
+function fnIndexOfLine(line) {
+  var lo = 0, hi = fnStartLines.length - 1, r = -1;
+  while (lo <= hi) {
+    var mid = (lo + hi) >> 1;
+    if (fnStartLines[mid] <= line) { r = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  return r;
+}
+
+function fnEndLine(i) {
+  return i + 1 < fnStartLines.length ? fnStartLines[i + 1] : (asmDoc ? asmDoc.lineCount() : 0);
+}
+
+function buildArrows() {
+  arrowRaw = []; arrowLaid = []; fnStartLines = [];
+  var ok = functionList.length > 0, i;
+  for (i = 0; i < functionList.length; i++) {
+    if (functionList[i].asmLine == null || (i && functionList[i].asmLine < functionList[i - 1].asmLine)) { ok = false; break; }
+    fnStartLines.push(functionList[i].asmLine);
+    arrowRaw.push([]);
+  }
+  if (!ok) { fnStartLines = []; arrowRaw = []; return; }
+  var seen = {};
+  Object.keys(xrefFrom.at).forEach(function (addr) {
+    var sl = addrLine.get(parseInt(addr, 16));
+    if (sl == null) return;
+    xrefFrom.at[addr].forEach(function (e) {
+      if (!BRANCH_KIND.test(e.kind) || !/^0x/.test(e.to)) return;
+      var tl = addrLine.get(parseInt(e.to, 16));
+      if (tl == null || tl === sl) return;
+      var fi = fnIndexOfLine(sl);
+      if (fi < 0 || tl < fnStartLines[fi] || tl >= fnEndLine(fi)) return;
+      var key = sl + ':' + tl;
+      if (seen[key]) return;
+      seen[key] = 1;
+      arrowRaw[fi].push({ a: sl, b: tl, lo: Math.min(sl, tl), hi: Math.max(sl, tl), cond: e.kind !== 'b', lane: -1 });
+    });
+  });
+}
+
+function layoutFn(fi) {
+  if (arrowLaid[fi]) return arrowLaid[fi];
+  var list = arrowRaw[fi].slice().sort(function (x, y) { return (x.hi - x.lo) - (y.hi - y.lo); });
+  var start = fnStartLines[fi], n = fnEndLine(fi) - start, lanes = [], l, j, k, free;
+  for (l = 0; l < ARROW_LANES; l++) lanes.push(new Uint8Array(n + 1));
+  list.forEach(function (ar) {
+    if (ar.hi - ar.lo > ARROW_MAX_SPAN) return;
+    for (l = 0; l < ARROW_LANES; l++) {
+      free = true;
+      for (k = ar.lo - start; k <= ar.hi - start; k++) if (lanes[l][k]) { free = false; break; }
+      if (free) { for (j = ar.lo - start; j <= ar.hi - start; j++) lanes[l][j] = 1; ar.lane = l; break; }
+    }
+  });
+  arrowLaid[fi] = list;
+  return list;
+}
+
+function updateArrowMode() {
+  var on = !!(asmDoc && curDoc === asmDoc && fnStartLines.length && arrowRaw.some(function (x) { return x.length; }));
+  if (on === arrowOn) { scheduleArrows(); return; }
+  arrowOn = on;
+  var wrap = editor.getWrapperElement();
+  if (on) wrap.classList.add('arrows-on'); else wrap.classList.remove('arrows-on');
+  if (!arrowSvg) {
+    arrowSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    arrowSvg.id = 'arrows';
+    arrowSvg.setAttribute('width', ARROW_TIP + 6);
+    editor.getScrollerElement().querySelector('.CodeMirror-sizer').appendChild(arrowSvg);
+  }
+  arrowSvg.style.display = on ? 'block' : 'none';
+  editor.refresh();
+  scheduleArrows();
+}
+
+function scheduleArrows() {
+  if (arrowRaf) return;
+  arrowRaf = requestAnimationFrame(function () { arrowRaf = 0; renderArrows(); });
+}
+
+function renderArrows() {
+  if (!arrowOn || !arrowSvg) return;
+  var vp = editor.getViewport(), sc = editor.getScrollerElement(), sizer = arrowSvg.parentNode;
+  var K = editor.charCoords({ line: vp.from, ch: 0 }, 'window').top - sizer.getBoundingClientRect().top - editor.heightAtLine(vp.from, 'local');
+  var th = editor.defaultTextHeight() / 2;
+  var top = Math.max(0, sc.scrollTop - 100), height = sc.clientHeight + 200;
+  var cur = editor.getCursor().line;
+  var fi = fnIndexOfLine(vp.from), out = [], count = 0;
+  if (fi < 0) fi = 0;
+  var yOf = function (line) { return editor.heightAtLine(line, 'local') + K + th - top; };
+  for (; fi < fnStartLines.length && fnStartLines[fi] < vp.to && count < ARROW_MAX_DRAW; fi++) {
+    if (fnEndLine(fi) <= vp.from) continue;
+    arrowRaw[fi].length && layoutFn(fi).forEach(function (ar) {
+      if (ar.lane < 0 || ar.hi < vp.from || ar.lo > vp.to || count >= ARROW_MAX_DRAW) return;
+      count++;
+      var x = ARROW_TIP - 14 - ar.lane * ARROW_LANE_W, ya = yOf(ar.a), yb = yOf(ar.b);
+      var back = ar.b < ar.a, hot = ar.a === cur || ar.b === cur;
+      var col = back ? '#ffcc66' : '#73d0ff', w = hot ? 2 : 1, op = hot ? 1 : 0.6;
+      var dash = ar.cond ? ' stroke-dasharray="3 2"' : '';
+      out.push('<path d="M' + (ARROW_TIP - 4) + ' ' + ya + 'H' + x + 'V' + yb + 'H' + (ARROW_TIP - 7) + '" fill="none" stroke="' + col + '" stroke-width="' + w + '" opacity="' + op + '"' + dash + '/>');
+      out.push('<polygon points="' + ARROW_TIP + ',' + yb + ' ' + (ARROW_TIP - 7) + ',' + (yb - 3.5) + ' ' + (ARROW_TIP - 7) + ',' + (yb + 3.5) + '" fill="' + col + '" opacity="' + op + '"/>');
+    });
+  }
+  arrowSvg.style.top = top + 'px';
+  arrowSvg.setAttribute('height', height);
+  arrowSvg.innerHTML = out.join('');
+}
+
+editor.on('scroll', scheduleArrows);
+editor.on('update', scheduleArrows);
+editor.on('cursorActivity', scheduleArrows);
+window.addEventListener('resize', scheduleArrows);
 </script>
 </body>
 </html>
